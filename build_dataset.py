@@ -19,7 +19,7 @@ RECIPIENT_FIELDS = ("To", "Cc", "Bcc")
 FEATURE_FIELDS = ("To", "Cc")
 
 # Real span of the corpus; dates outside it (e.g. 1979, 2044) are corrupt headers
-DATE_LO = int(datetime(1998, 12, 1, tzinfo=timezone.utc).timestamp())
+DATE_LO = int(datetime(1998, 11, 29, tzinfo=timezone.utc).timestamp())
 DATE_HI = int(datetime(2002, 7, 1, tzinfo=timezone.utc).timestamp())
 CHUNK_SIZE = 2048
 
@@ -33,17 +33,26 @@ EDGE_FEAT_NAMES = [
 ]
 
 
-ADDRESS = re.compile(r"[^@\s<>,;/]+@[^@\s<>,;/]+")
+LOCAL_PART = re.compile(r"[a-z0-9][a-z0-9._-]*")
+DOMAIN = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
+
+
+def _normalize(addr):
+    # Lotus Notes conversion left quote/dot debris in Enron addresses:
+    # ".'wagman@", "kriendler'.'jason@", "e..olmstead@", "pherrington'@"
+    local, _, domain = addr.lower().strip().strip("'\"").rpartition("@")
+    local = re.sub(r"[\"'`]", "", local)
+    local = re.sub(r"\.{2,}", ".", local).strip(".")
+    if LOCAL_PART.fullmatch(local) and DOMAIN.fullmatch(domain):
+        return f"{local}@{domain}"
+    return None
 
 
 def _addrs(msg, field):
     # strict=False: the strict default (patched 3.11+) returns nothing for the whole
     # header if any single address in it is malformed
-    out = set()
-    for _, a in getaddresses(msg.get_all(field, []), strict=False):
-        a = a.lower().strip().strip("'\"").strip()
-        if ADDRESS.fullmatch(a):
-            out.add(a)
+    out = {_normalize(a) for _, a in getaddresses(msg.get_all(field, []), strict=False)}
+    out.discard(None)
     return out
 
 
@@ -157,15 +166,38 @@ def build_enron_graph(maildir_root, directed=True):
                 skipped["bad_date"] += 1
                 continue
 
+            if 'enron.com' not in sender: 
+                skipped['external-email'] += 1
+                continue 
+
             s = nid(sender)
             # sorted(): set order depends on per-process string hashing
             for r in sorted(recipients):
+                if 'enron.com' not in r:
+                    skipped['external-email'] += 1
+                    continue 
+
                 src.append(s)
                 dst.append(nid(r))
                 ts.append(timestamp)
                 feats.append([float(r in fields[f]) for f in FEATURE_FIELDS] + shared)
 
     print(f"{len(filepaths)} files -> {len(seen) - skipped['bad_date']} emails, {len(src)} edges; skipped: {dict(skipped)}")
+
+    # Name fragments ("wagman@"), reversed/garbled names ("bob.dave@") and mailing
+    # lists ("enw.all@") only ever appear as recipients. Keep addresses that both
+    # sent and received, i.e. ones that behave like real mailboxes
+    active = set(src) & set(dst)
+    old_names = list(node_ids)
+    remap = {old: new for new, old in enumerate(sorted(active))}
+    keep = [i for i in range(len(src)) if src[i] in active and dst[i] in active]
+    print(f"Kept {len(remap)}/{len(old_names)} nodes that both send and receive, "
+          f"{len(keep)}/{len(src)} edges")
+    src = [remap[src[i]] for i in keep]
+    dst = [remap[dst[i]] for i in keep]
+    ts = [ts[i] for i in keep]
+    feats = [feats[i] for i in keep]
+    node_names = [old_names[old] for old in sorted(active)]
 
     edge_index = torch.tensor([src, dst], dtype=torch.long)
     t = torch.tensor(ts, dtype=torch.long)
@@ -182,9 +214,11 @@ def build_enron_graph(maildir_root, directed=True):
     return Data(
         edge_index=edge_index[:, perm],
         edge_attr=edge_attr[perm],
-        t=t[perm],
-        num_nodes=len(node_ids),
-        node_names=list(node_ids),
+        # Seconds since DATE_LO (a Sunday) rather than since the epoch (a Thursday),
+        t=t[perm] - DATE_LO,
+        t0=DATE_LO,
+        num_nodes=len(node_names),
+        node_names=node_names,
         edge_feat_names=EDGE_FEAT_NAMES,
     )
 
