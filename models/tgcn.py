@@ -70,7 +70,7 @@ class TGCN(nn.Module):
 
         return z, h, start
 
-    def score(self, z, start, ei, ts, neg=True):
+    def score(self, z, start, ei, ts, neg=1):
         # z[i] has seen weeks up to start+i, so it predicts edges in week start+i+1
         prev = ts // self.window_size - start - 1
         mask = (prev >= 0) & (prev < z.size(0))
@@ -83,8 +83,8 @@ class TGCN(nn.Module):
             return pos, None
 
         # Negatives: keep each positive's src and week, swap in a random dst
-        neg_dst = torch.randint(0, z.size(1), dst.shape, device=dst.device)
-        neg = (src_z * self.dst_net(z[prev, neg_dst])).sum(-1)
+        neg_dst = torch.randint(0, z.size(1), (dst.size(0)*neg,), device=dst.device)
+        neg = (src_z.repeat(neg,1) * self.dst_net(z[prev.repeat(neg), neg_dst])).sum(-1)
         return pos, neg
 
     def loss(self, pos, neg):

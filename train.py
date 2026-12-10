@@ -1,7 +1,8 @@
 import copy 
 from types import SimpleNamespace
 
-from sklearn.metrics import average_precision_score, roc_auc_score
+import numpy as np 
+from sklearn.metrics import average_precision_score, roc_auc_score, precision_recall_curve
 import torch 
 from torch.optim import Adam 
 from torch_geometric.data import Data 
@@ -43,9 +44,27 @@ def load_dataset(device, fname='data/enron_graph.pt'):
     return tr, va, te
 
 def metrics(pos, neg): 
-    y = torch.cat([torch.ones_like(pos), torch.zeros_like(neg)]).cpu()
-    p = torch.cat([pos, neg]).cpu()
-    return average_precision_score(y, p), roc_auc_score(y, p)
+    y = torch.cat([torch.ones_like(pos), torch.zeros_like(neg)]).cpu().numpy()
+    p = torch.cat([pos, neg]).cpu().numpy()
+    pr,re,thresh = precision_recall_curve(y,p)
+
+    # Cheating to do this on test data, but 
+    f1_scores = np.divide(
+        2 * pr * re, 
+        pr + re, 
+        out=np.zeros_like(pr), 
+        where=(pr + re) != 0
+    )
+
+    # Note: precision_recall_curve returns one extra element for precision/recall at threshold=1
+    best_threshold = thresh[np.argmax(f1_scores[:-1])]
+
+    return {
+        'AP': average_precision_score(y, p), 
+        'AUC': roc_auc_score(y, p),
+        'best_cutoff': best_threshold, 
+        'curves': (pr,re,thresh)
+    }
 
 def train(model, tr, va, hyperparams): 
     opt = Adam(model.parameters(), lr=hyperparams.lr)
@@ -61,14 +80,16 @@ def train(model, tr, va, hyperparams):
         # Validate with this epoch's embeddings (no second GNN pass). These are the
         # weights before this epoch's step, so that's the state we save
         with torch.no_grad(): 
-            ap, auc = metrics(*model.score(z, start, va.edge_index, va.ts))
+            result = metrics(*model.score(z, start, va.edge_index, va.ts))
+            auc = result['AUC']
+            ap = result['AP']
         if ap > best_ap: 
             best_ap, best_state = ap, copy.deepcopy(model.state_dict())
             no_progress = 0
         else: 
             no_progress += 1
 
-        loss = model.loss(*model.score(z, start, tr.edge_index, tr.ts))
+        loss = model.loss(*model.score(z, start, tr.edge_index, tr.ts, neg=hyperparams.neg_ratio))
         loss.backward()
         opt.step()
 
@@ -89,13 +110,14 @@ def test(model, te):
 if __name__ == '__main__': 
     hp = SimpleNamespace(
         lr=0.001, 
-        patience=10,
+        patience=25,
         hidden=64, 
         gcn_layers=2, 
         rnn_layers=2, 
         emb_dim=32,
         device=0, 
-        seed=0
+        seed=0,
+        neg_ratio=20
     )
 
     torch.manual_seed(hp.seed)

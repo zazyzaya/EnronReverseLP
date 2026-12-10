@@ -8,7 +8,9 @@ from train import load_dataset
 @torch.no_grad
 def get_approx_adj_mats(model, g):
     # Generate the embeddings for source and destination nodes
-    _, h, _ = model.embed(g.x, g.hist_ei, g.hist_ts)
+    z, h, _ = model.embed(g.x, g.hist_ei, g.hist_ts)    
+    A_counter = torch.sigmoid(model.src_net(z[-1]) @ model.dst_net(z[-1]).T).cpu()
+
     z, _, _ = model.embed(g.x, g.edge_index, g.ts, h)
 
     src_z = model.src_net(z)            # L x V x d
@@ -19,7 +21,8 @@ def get_approx_adj_mats(model, g):
     A = torch.sigmoid(src_z @ dst_z.transpose(1,2))
 
     # Offset so A_hat[i] predicts A[i+1]
-    return A[:-1].cpu()
+    return A[:-1].cpu(), A_counter
+
 
 @torch.no_grad
 def get_actual_adj_mats(model, g):
@@ -39,7 +42,7 @@ def get_data_for_analysis():
     model = TGCN.load('../weights/tgcn-s0.pt')
     _, _, g = load_dataset(0, fname='../data/enron_graph.pt')
     try:
-        A_hat = get_approx_adj_mats(model, g)
+        A_hat, A_counter = get_approx_adj_mats(model, g)
         A = get_actual_adj_mats(model, g)
         ts = g.ts[1:].cpu()
         names = g.node_names
@@ -51,4 +54,4 @@ def get_data_for_analysis():
         gc.collect()
         torch.cuda.empty_cache()
 
-    return A_hat, A, ts, names
+    return A_hat, A_counter, A, ts, names
